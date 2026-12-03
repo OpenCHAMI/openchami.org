@@ -1,0 +1,17 @@
+[
+  {
+    "ResourceType": "AWS::S3::Bucket",
+    "LogicalResourceId": "WebsiteBucket",
+    "ResourceIdentifier": {"BucketName": "ochami-web"}
+  },
+  {
+    "ResourceType": "AWS::S3::BucketPolicy",
+    "LogicalResourceId": "WebsiteBucketPolicy",
+    "ResourceIdentifier": {"Bucket": "ochami-web"}
+  },
+  {
+    "ResourceType": "AWS::CloudFront::Distribution",
+    "LogicalResourceId": "WebsiteDistribution",
+    "ResourceIdentifier": {"Id": "E291GL86ZMAEXB"}
+  }
+]
