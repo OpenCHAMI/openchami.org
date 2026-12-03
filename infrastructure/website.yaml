@@ -13,6 +13,8 @@ Metadata:
     ParameterGroups:
       - Label: {default: Existing resources}
         Parameters: [BucketName, CertificateArn, WebAclArn]
+      - Label: {default: Rollout}
+        Parameters: [LockDownBucket]
 
 Parameters:
   BucketName:
@@ -41,6 +43,23 @@ Parameters:
       either; it is referenced so that adopting the distribution does not
       detach it.
 
+  LockDownBucket:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Whether to close the bucket to the public. Leave this false for the first
+      update, which moves the distribution onto the origin access control while
+      the website endpoint stays reachable as a fallback. Once the site has been
+      checked, set it to true in a second update to drop the public-read policy,
+      switch on the public-access blocks and remove the website configuration.
+      Doing both in one update would take the website endpoint away while the
+      distribution was still being deployed onto the new origin, which is a
+      visible outage for as long as that takes.
+
+Conditions:
+  ShouldLockDownBucket: !Equals [!Ref LockDownBucket, 'true']
+
 Resources:
   # Adopted, not created. Every property below matches the live bucket, because
   # a property that differs would be applied as a change on the next update
@@ -51,38 +70,39 @@ Resources:
     UpdateReplacePolicy: Retain
     Properties:
       BucketName: !Ref BucketName
-      # Serving as an S3 *website* endpoint, not the REST endpoint. This is
-      # what turns /docs/ into /docs/index.html, serves error.html on 404, and
-      # runs the redirects below. A REST endpoint does none of those, which is
-      # why moving to an origin access control is a behaviour change and not a
-      # security toggle. See README.md.
-      WebsiteConfiguration:
-        IndexDocument: index.html
-        ErrorDocument: error.html
-        RoutingRules:
-          - RoutingRuleCondition: {KeyPrefixEquals: github}
-            RedirectRule: {HostName: github.com, ReplaceKeyWith: openchami}
-          - RoutingRuleCondition: {KeyPrefixEquals: slack}
-            RedirectRule:
-              HostName: join.slack.com
-              ReplaceKeyWith: /t/openchami/shared_invite/zt-2xn9wctqq-tptRqPUeFQtTsENRkrCkBg
-          - RoutingRuleCondition:
-              KeyPrefixEquals: announcements/2025/06/dell-joins-openchami
-            RedirectRule:
-              HostName: www.openchami.org
-              ReplaceKeyWith: announcements/dell-joins-openchami/
-          - RoutingRuleCondition:
-              KeyPrefixEquals: blog/2025/04/dell-joins-openchami
-            RedirectRule:
-              HostName: www.openchami.org
-              ReplaceKeyWith: announcements/dell-joins-openchami/
-      # A website endpoint can only serve anonymously, so none of these blocks
-      # can be turned on while the origin stays a website endpoint.
+      # Retained only until LockDownBucket is set, as a fallback while the
+      # distribution moves to the REST endpoint. The behaviours configured here
+      # are reproduced by WebsiteRewriteFunction and the distribution's custom
+      # error responses; see README.md.
+      WebsiteConfiguration: !If
+        - ShouldLockDownBucket
+        - !Ref 'AWS::NoValue'
+        - IndexDocument: index.html
+          ErrorDocument: error.html
+          RoutingRules:
+            - RoutingRuleCondition: {KeyPrefixEquals: github}
+              RedirectRule: {HostName: github.com, ReplaceKeyWith: openchami}
+            - RoutingRuleCondition: {KeyPrefixEquals: slack}
+              RedirectRule:
+                HostName: join.slack.com
+                ReplaceKeyWith: /t/openchami/shared_invite/zt-2xn9wctqq-tptRqPUeFQtTsENRkrCkBg
+            - RoutingRuleCondition:
+                KeyPrefixEquals: announcements/2025/06/dell-joins-openchami
+              RedirectRule:
+                HostName: www.openchami.org
+                ReplaceKeyWith: announcements/dell-joins-openchami/
+            - RoutingRuleCondition:
+                KeyPrefixEquals: blog/2025/04/dell-joins-openchami
+              RedirectRule:
+                HostName: www.openchami.org
+                ReplaceKeyWith: announcements/dell-joins-openchami/
+      # A website endpoint can only serve anonymously, so these can only be
+      # switched on once nothing depends on it.
       PublicAccessBlockConfiguration:
-        BlockPublicAcls: false
-        BlockPublicPolicy: false
-        IgnorePublicAcls: false
-        RestrictPublicBuckets: false
+        BlockPublicAcls: !If [ShouldLockDownBucket, true, false]
+        BlockPublicPolicy: !If [ShouldLockDownBucket, true, false]
+        IgnorePublicAcls: !If [ShouldLockDownBucket, true, false]
+        RestrictPublicBuckets: !If [ShouldLockDownBucket, true, false]
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerEnforced
@@ -103,11 +123,111 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: PublicReadGetObject
+          # Only this distribution may read the bucket. SourceArn is what makes
+          # that true: without it any CloudFront distribution in any account
+          # could use the bucket as an origin.
+          - Sid: AllowThisDistributionRead
             Effect: Allow
-            Principal: '*'
+            Principal:
+              Service: cloudfront.amazonaws.com
             Action: s3:GetObject
             Resource: !Sub '${WebsiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub
+                  - 'arn:${Partition}:cloudfront::${Account}:distribution/${Id}'
+                  - Partition: !Ref 'AWS::Partition'
+                    Account: !Ref 'AWS::AccountId'
+                    Id: !Ref WebsiteDistribution
+          # Dropped by the second update. Until then the website endpoint keeps
+          # working, so the rollout can be reversed by pointing the origin back.
+          - !If
+            - ShouldLockDownBucket
+            - !Ref 'AWS::NoValue'
+            - Sid: PublicReadGetObject
+              Effect: Allow
+              Principal: '*'
+              Action: s3:GetObject
+              Resource: !Sub '${WebsiteBucket.Arn}/*'
+
+  WebsiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-website-bucket'
+        Description: Lets only this distribution read the website bucket.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Reproduces what the S3 website endpoint used to do for free. The REST
+  # endpoint an origin access control requires serves raw objects only: it has
+  # no index documents and no redirect rules.
+  #
+  # infrastructure/test-website-function.js extracts the code below and checks
+  # it against the URL shapes the site actually serves. Run it after any edit.
+  WebsiteRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-rewrite-and-redirect'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Index documents and the former bucket redirect rules.
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        // Former RoutingRules from the bucket's website configuration. These
+        // matched with KeyPrefixEquals, a prefix match on the object key
+        // rather than an exact match, so the prefix form is kept deliberately.
+        var REDIRECTS = [
+          { prefix: 'github', to: 'https://github.com/openchami' },
+          {
+            prefix: 'slack',
+            to: 'https://join.slack.com/t/openchami/shared_invite/zt-2xn9wctqq-tptRqPUeFQtTsENRkrCkBg'
+          },
+          {
+            prefix: 'announcements/2025/06/dell-joins-openchami',
+            to: 'https://www.openchami.org/announcements/dell-joins-openchami/'
+          },
+          {
+            prefix: 'blog/2025/04/dell-joins-openchami',
+            to: 'https://www.openchami.org/announcements/dell-joins-openchami/'
+          }
+        ];
+
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+
+          // The object key as the bucket's routing rules saw it: no leading
+          // slash.
+          var key = uri.replace(/^\/+/, '');
+
+          for (var i = 0; i < REDIRECTS.length; i++) {
+            if (key.indexOf(REDIRECTS[i].prefix) === 0) {
+              return {
+                statusCode: 301,
+                statusDescription: 'Moved Permanently',
+                headers: { location: { value: REDIRECTS[i].to } }
+              };
+            }
+          }
+
+          // Index documents. The website endpoint resolved /docs/ to
+          // /docs/index.html; the REST endpoint answers 403 for it.
+          if (uri.endsWith('/')) {
+            request.uri = uri + 'index.html';
+            return request;
+          }
+
+          // A path whose last segment has no extension is a Hugo page
+          // directory reached without its trailing slash.
+          var lastSegment = uri.substring(uri.lastIndexOf('/') + 1);
+          if (lastSegment.length > 0 && lastSegment.indexOf('.') === -1) {
+            request.uri = uri + '/index.html';
+          }
+
+          return request;
+        }
 
   WebsiteDistribution:
     Type: AWS::CloudFront::Distribution
@@ -136,25 +256,20 @@ Resources:
           SslSupportMethod: sni-only
           MinimumProtocolVersion: TLSv1.2_2021
         Origins:
-          # The origin id is the website endpoint's hostname, which is how the
-          # distribution was built by hand. Renaming it would replace the
-          # origin, so it stays as it is.
-          - Id: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
-            DomainName: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
+          # The bucket's REST endpoint, reached with a signed request through
+          # the origin access control. This leg is HTTPS, which the website
+          # endpoint could not offer.
+          - Id: website-bucket
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
             ConnectionAttempts: 3
             ConnectionTimeout: 10
-            # A website endpoint serves no HTTPS, so this leg is plaintext
-            # inside AWS. An origin access control would fix that as well as
-            # closing the bucket; see README.md.
-            CustomOriginConfig:
-              HTTPPort: 80
-              HTTPSPort: 443
-              OriginProtocolPolicy: http-only
-              OriginSSLProtocols: [TLSv1.2]
-              OriginReadTimeout: 30
-              OriginKeepaliveTimeout: 5
+            OriginAccessControlId: !GetAtt WebsiteOriginAccessControl.Id
+            S3OriginConfig:
+              # Empty: this is the modern origin access control, not a legacy
+              # origin access identity.
+              OriginAccessIdentity: ''
         DefaultCacheBehavior:
-          TargetOriginId: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
+          TargetOriginId: website-bucket
           ViewerProtocolPolicy: redirect-to-https
           AllowedMethods: [HEAD, GET]
           CachedMethods: [HEAD, GET]
@@ -162,6 +277,22 @@ Resources:
           SmoothStreaming: false
           # Managed-CachingOptimized.
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt WebsiteRewriteFunction.FunctionARN
+        CustomErrorResponses:
+          # The origin access control grants GetObject and nothing else, so S3
+          # answers a request for a key that does not exist with 403 rather
+          # than 404. Both have to be mapped, or missing pages would reach
+          # visitors as Access Denied.
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /error.html
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /error.html
+            ErrorCachingMinTTL: 60
 
 Outputs:
   BucketName:
