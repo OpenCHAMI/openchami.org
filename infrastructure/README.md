@@ -4,10 +4,15 @@ The website has always been built by hand in the AWS console. This directory
 describes it in CloudFormation instead, so that changes to it arrive as
 reviewable diffs.
 
-`website.yaml` does not create anything. Every resource in it already exists and
-is serving traffic right now; the template is written to match that live state
-exactly, and the procedure below *adopts* those resources into a stack without
-modifying them.
+The bucket and the distribution were not created by this template: they were
+already serving traffic when it was written, and were *adopted* into a stack by
+the import procedure below, which brought them under management without
+modifying them. The origin access control and the rewrite function are the only
+resources the stack itself created.
+
+If you are setting this up in a fresh account rather than working with the
+existing one, skip the import and deploy the template normally; the import
+section is there because this account's history requires it.
 
 ## What the stack covers
 
@@ -16,6 +21,8 @@ modifying them.
 | Content bucket | `ochami-web` (us-west-1) |
 | Its public-read bucket policy | `PublicReadGetObject` |
 | CloudFront distribution | `E291GL86ZMAEXB` |
+| Origin access control | created by the stack |
+| URL rewrite/redirect function | created by the stack |
 
 Deliberately **outside** the stack:
 
@@ -104,39 +111,104 @@ One gap to be aware of: CloudFormation does not support drift detection for
 `AWS::S3::BucketPolicy`, so the bucket policy cannot be verified this way. It
 was transcribed from the live policy by hand.
 
-## How this interacts with `hugo deploy`
+## How the bucket is protected
 
-It does not. The `S3_Deploy_Hugo.yml` workflow runs
-`hugo deploy --invalidateCDN=true`, which writes objects through the S3 API and
-then issues a CloudFront invalidation. Neither touches the bucket or
-distribution *configuration*, so deploys are unaffected by the adoption and
-need no changes.
+CloudFront reaches the bucket's REST endpoint with a signed request through an
+**origin access control**, and the bucket policy allows reads from the
+CloudFront service principal only when `AWS:SourceArn` is this distribution.
+No other distribution, in this account or any other, can use the bucket as an
+origin, and nothing can read it anonymously. This is the same arrangement as
+the package archive in `OpenCHAMI/distributor`.
 
-## Why the bucket is public
+Getting there meant replacing three things the S3 **website** endpoint used to
+provide and the REST endpoint does not:
 
-The distribution's origin is the bucket's S3 **website** endpoint
-(`ochami-web.s3-website-us-west-1.amazonaws.com`), not its REST endpoint. A
-website endpoint can only serve anonymous requests, which is why the bucket
-carries a `PublicReadGetObject` policy and has all four public-access blocks
-switched off. It is also why the CloudFront-to-origin leg is plain HTTP: website
-endpoints do not offer HTTPS.
-
-That differs from how the package archive is hosted (see
-`OpenCHAMI/distributor`, `infrastructure/packages-archive.yaml`), where
-CloudFront reaches a private bucket through an origin access control.
-
-The website cannot simply be switched to the same pattern, because the website
-endpoint supplies three behaviours the REST endpoint does not:
-
-1. **Index documents for subdirectories.** The website endpoint turns a request
-   for `/docs/` into `/docs/index.html`. The REST endpoint returns 403.
-   CloudFront's `DefaultRootObject` only covers `/`, so on a Hugo site this
-   would break every page except the home page.
-2. **Redirect routing rules.** Four of them, including `/github` and `/slack`,
-   which are shared links. The REST endpoint has no equivalent.
+1. **Index documents.** The website endpoint resolved `/docs/` to
+   `/docs/index.html`; the REST endpoint answers 403. CloudFront's
+   `DefaultRootObject` only covers `/`, so without a replacement every page on
+   a Hugo site except the home page would break.
+2. **Redirect routing rules.** Four of them, `/github` and `/slack` among them,
+   which are links shared in the wild.
 3. **An error document.** `error.html`, served on 404.
 
-Moving to an origin access control therefore means reimplementing all three in
-CloudFront — a CloudFront Function for the rewrites and redirects, and a custom
-error response for the 404 page. That change is deliberately kept separate from
-this adoption so it can be reviewed on its own.
+The first two are now handled by `WebsiteRewriteFunction`, a CloudFront Function
+on viewer-request. The third is handled by the distribution's custom error
+responses, which map **both 403 and 404** to `/error.html` — 403 matters because
+the origin access control grants `GetObject` and nothing else, so S3 reports a
+key that does not exist as Access Denied rather than Not Found.
+
+The function is the part most likely to break the site, since every request
+passes through it. Its test cases run offline against the code as it appears in
+the template:
+
+```sh
+node infrastructure/test-website-function.js
+```
+
+## Rolling out the origin access control
+
+Do it in **two updates**, using the `LockDownBucket` parameter. One update
+would take the website endpoint away while the distribution was still deploying
+onto the new origin, which is a visible outage for as long as that takes
+(usually five to ten minutes).
+
+First update — move the origin, leaving the bucket publicly readable and the
+website endpoint intact as a fallback:
+
+```sh
+aws cloudformation deploy \
+  --stack-name openchami-website \
+  --template-file infrastructure/website.yaml \
+  --parameter-overrides LockDownBucket=false \
+      CertificateArn=<certificate arn> WebAclArn=<web acl arn> \
+  --region us-west-1
+```
+
+Then check the site, which is now being served through the new origin. Cover
+one of each URL shape, because each exercises a different piece:
+
+```sh
+curl -sI https://openchami.org/            | head -1   # index at the root
+curl -sI https://openchami.org/docs/       | head -1   # index in a directory
+curl -sI https://openchami.org/docs        | head -1   # no trailing slash
+curl -sI https://openchami.org/slack       | head -1   # 301, former rule
+curl -sI https://openchami.org/no-such-page | head -1  # 404, not 403
+```
+
+Second update — close the bucket, once the above looks right:
+
+```sh
+aws cloudformation deploy \
+  --stack-name openchami-website \
+  --template-file infrastructure/website.yaml \
+  --parameter-overrides LockDownBucket=true \
+      CertificateArn=<certificate arn> WebAclArn=<web acl arn> \
+  --region us-west-1
+```
+
+This drops the public-read statement, switches on all four public-access blocks
+and removes the website configuration. Confirm the bucket is no longer readable
+directly, which should now fail:
+
+```sh
+curl -sI https://ochami-web.s3.us-west-1.amazonaws.com/index.html | head -1
+```
+
+## Rolling back
+
+While `LockDownBucket` is false the change is reversible by redeploying the
+previous template revision: the website endpoint is still serving and the public
+policy is still in place, so pointing the origin back at it restores the old
+path. After the second update it is no longer reversible that way, because the
+website configuration has been removed — recovering means setting
+`LockDownBucket=false` and redeploying, then restoring the website
+configuration, which the first revision of this template records in full.
+
+## How this interacts with `hugo deploy`
+
+Still not at all, in either stage. `hugo deploy` writes objects through the S3
+API with the deploy user's credentials and then issues a CloudFront
+invalidation. Public-access blocks do not affect authenticated IAM access, and
+the CloudFront bucket policy is not a public policy — it names a service
+principal and constrains it with `SourceArn` — so `BlockPublicPolicy` does not
+reject it.
