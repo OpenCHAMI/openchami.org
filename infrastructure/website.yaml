@@ -1,0 +1,177 @@
+---
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  The openchami.org website as it runs today: the content bucket, its public
+  read policy, and the CloudFront distribution serving all eight hostnames.
+  This template exists to ADOPT those resources unchanged, so later changes are
+  reviewable diffs rather than console surgery. See infrastructure/README.md.
+  Deploy in us-west-1, the bucket's region.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Existing resources}
+        Parameters: [BucketName, CertificateArn, WebAclArn]
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: ochami-web
+    Description: >-
+      The content bucket, which `hugo deploy` writes to. Named in the website
+      repo's config/_default/hugo.toml as the aws-deployment target.
+
+  CertificateArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-z-]*:acm:us-east-1:[0-9]{12}:certificate/.+$'
+    Description: >-
+      ACM certificate covering all eight hostnames, in us-east-1 because that
+      is the only region CloudFront accepts one from. Read the live value with
+      `aws cloudfront get-distribution-config --id <id>
+      --query DistributionConfig.ViewerCertificate.ACMCertificateArn`.
+      Not adopted by this stack: ACM certificates cannot be imported.
+
+  WebAclArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-z-]*:wafv2:us-east-1:[0-9]{12}:global/webacl/.+$'
+    Description: >-
+      The WAFv2 web ACL already attached to the distribution. Read the live
+      value from `DistributionConfig.WebACLId`. Not adopted by this stack
+      either; it is referenced so that adopting the distribution does not
+      detach it.
+
+Resources:
+  # Adopted, not created. Every property below matches the live bucket, because
+  # a property that differs would be applied as a change on the next update
+  # rather than reported as drift.
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      # Serving as an S3 *website* endpoint, not the REST endpoint. This is
+      # what turns /docs/ into /docs/index.html, serves error.html on 404, and
+      # runs the redirects below. A REST endpoint does none of those, which is
+      # why moving to an origin access control is a behaviour change and not a
+      # security toggle. See README.md.
+      WebsiteConfiguration:
+        IndexDocument: index.html
+        ErrorDocument: error.html
+        RoutingRules:
+          - RoutingRuleCondition: {KeyPrefixEquals: github}
+            RedirectRule: {HostName: github.com, ReplaceKeyWith: openchami}
+          - RoutingRuleCondition: {KeyPrefixEquals: slack}
+            RedirectRule:
+              HostName: join.slack.com
+              ReplaceKeyWith: /t/openchami/shared_invite/zt-2xn9wctqq-tptRqPUeFQtTsENRkrCkBg
+          - RoutingRuleCondition:
+              KeyPrefixEquals: announcements/2025/06/dell-joins-openchami
+            RedirectRule:
+              HostName: www.openchami.org
+              ReplaceKeyWith: announcements/dell-joins-openchami/
+          - RoutingRuleCondition:
+              KeyPrefixEquals: blog/2025/04/dell-joins-openchami
+            RedirectRule:
+              HostName: www.openchami.org
+              ReplaceKeyWith: announcements/dell-joins-openchami/
+      # A website endpoint can only serve anonymously, so none of these blocks
+      # can be turned on while the origin stays a website endpoint.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+
+  WebsiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${WebsiteBucket.Arn}/*'
+
+  WebsiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: ''
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        DefaultRootObject: index.html
+        WebACLId: !Ref WebAclArn
+        Aliases:
+          - openchami.org
+          - www.openchami.org
+          - openchami.dev
+          - www.openchami.dev
+          - ochami.org
+          - www.ochami.org
+          - ochami.dev
+          - www.ochami.dev
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          # The origin id is the website endpoint's hostname, which is how the
+          # distribution was built by hand. Renaming it would replace the
+          # origin, so it stays as it is.
+          - Id: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
+            DomainName: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
+            ConnectionAttempts: 3
+            ConnectionTimeout: 10
+            # A website endpoint serves no HTTPS, so this leg is plaintext
+            # inside AWS. An origin access control would fix that as well as
+            # closing the bucket; see README.md.
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: http-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+              OriginKeepaliveTimeout: 5
+        DefaultCacheBehavior:
+          TargetOriginId: !Sub '${BucketName}.s3-website-us-west-1.amazonaws.com'
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [HEAD, GET]
+          CachedMethods: [HEAD, GET]
+          Compress: true
+          SmoothStreaming: false
+          # Managed-CachingOptimized.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+
+Outputs:
+  BucketName:
+    Description: Content bucket, the hugo deploy target.
+    Value: !Ref WebsiteBucket
+
+  DistributionId:
+    Description: Distribution id, which hugo deploy invalidates after upload.
+    Value: !Ref WebsiteDistribution
+
+  DistributionDomainName:
+    Description: The distribution's own domain, which every hostname aliases to.
+    Value: !GetAtt WebsiteDistribution.DomainName
