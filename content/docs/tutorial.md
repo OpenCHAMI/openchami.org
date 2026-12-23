@@ -263,7 +263,7 @@ to other hypervisors.
 - Running on a host that supports Libvirt with enough resources to run multiple VMs; recommended is:
   - At least 4 CPU cores
   - At least 8 GB of RAM
-  - At least 20GB of free disk space
+  - At least 30GB of free disk space
 - sudo access on the host
 - A working Libvirt installation
   - `virsh`
@@ -378,11 +378,14 @@ grub2-mkconfig -o /etc/grub2.cfg
 # Enable mounting /tmp as tmpfs
 systemctl enable tmp.mount
 
+# Workaround ending up without working dnf
+rpm --import https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-9
+
 # Enable EPEL after the OS is installed
 dnf install -y epel-release
+dnf update -y
 
 # Install some other useful packages
-dnf install -y epel-release
 dnf install -y \
   awscli \
   buildah \
@@ -472,16 +475,24 @@ Machine Firmware (OVMF) instead of the default will allow one to see the
 console output for the PXE boot process so errors can more easily be
 troubleshot.
 
-On Red Hat systems:
-
+{{< tabs "install-ovmf" >}}
+{{< tab "Red Hat systems" >}}
 ```bash
 sudo dnf install -y edk2-ovmf
 ```
+{{< /tab >}}
+{{< tab "Ubuntu/Debian Systems" >}}
+```bash
+sudo apt install ovmf
+```
+{{< /tab >}}
+{{< /tabs>}}
+
 
 Next, create a virtual disk for the head node VM:
 
 ```bash
-qemu-img create -f qcow2 head.img 20G
+qemu-img create -f qcow2 head.img 30G
 ```
 
 Then, the head node VM can finally be created:
@@ -2928,7 +2939,7 @@ URI_INITRAMFS=$(echo "$URIS" | cut -d' ' -f2)
 URI_KERNEL=$(echo "$URIS" | cut -d' ' -f3)
 cat << EOF | sudo tee /etc/openchami/data/boot/compute-base-rocky9.yaml
 ---
-spec:
+- name: 'compute-base-rocky9'
   kernel: '${URI_KERNEL}'
   initrd: '${URI_INITRAMFS}'
   params: 'nomodeset ro root=live:${URI_IMG} ip=dhcp overlayroot=tmpfs overlayroot_cfgdisk=disabled apparmor=0 selinux=0 console=ttyS0,115200 ip6=off cloud-init=enabled ds=nocloud-net;s=http://172.16.0.254:8081/metadata-service'
@@ -2947,7 +2958,7 @@ config.
 Then, these new parameters can be patched into the existing configuration with:
 
 ```bash
-ochami boot config set "$(ochami boot config list | jq -r .[].metadata.uid)" -f yaml -d @/etc/openchami/data/boot/bss/compute-base-rocky9.yaml
+ochami boot config add -d @/etc/openchami/data/boot/compute-base-rocky9.yaml -f yaml -l debug
 ```
 
 Double-check that the params were updated:
